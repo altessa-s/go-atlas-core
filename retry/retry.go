@@ -51,7 +51,9 @@ func Do(ctx context.Context, fn func(context.Context) error, opts ...Option) err
 // Policy is a retry configuration materialized once via [NewPolicy], letting
 // hot call paths (e.g. a per-request HTTP attempt) reuse it across calls
 // without re-processing options on every invocation. A Policy is immutable
-// after construction and safe for concurrent use.
+// after construction and safe for concurrent use when its configured callbacks
+// and clock are safe for concurrent use. This includes any jitter source used
+// by its delay function.
 type Policy struct {
 	cfg *options
 }
@@ -239,8 +241,10 @@ const (
 	JitterAdditive JitterMode = iota
 	// JitterSymmetric varies the delay in either direction: d * (1 + j*(2*u - 1)).
 	JitterSymmetric
-	// JitterFull draws below the delay: d*(1 - j + j*u). With j = 1 it is full jitter, uniform in [0, d). The
-	// result is at least 1ns, because a zero delay stops [Do].
+	// JitterFull varies a positive delay d by sampling d*(1 - j + j*u).
+	// With j = 1 the sample is uniform in [0, d). With positive jitter
+	// the result is clamped to [1ns, d-1ns] when d > 1ns. A delay of 1ns
+	// stays at 1ns. A zero delay stays at zero and stops [Do].
 	JitterFull
 )
 
@@ -248,7 +252,9 @@ const (
 // backoff with optional jitter, suitable for [WithNextDelay]:
 //
 //	d = min(maxDelay, baseDelay * factor^attempt)
-//	delay(attempt) = clamp(jitterMode(d), 0, maxDelay)
+//
+// The selected [JitterMode] varies d and the result is capped at maxDelay.
+// [JitterFull] also applies a 1ns floor when d is positive.
 //
 // A zero or negative baseDelay yields 0 for every attempt, which stops [Do]
 // from retrying. [WithExponentialMaxDelay] caps the delay (unbounded by
@@ -337,7 +343,7 @@ func applyJitter(d, limit time.Duration, j, u float64, mode JitterMode) time.Dur
 	case JitterFull:
 		delay := float64(d) * (1 - j + j*u)
 		if delay >= float64(d) { // rounding at u close to 1; float64(d) may exceed math.MaxInt64
-			return d
+			return max(d-time.Nanosecond, time.Nanosecond)
 		}
 
 		return max(time.Duration(delay), 1)
