@@ -120,33 +120,41 @@ func TestExponentialFullJitterBounds(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
+		base    time.Duration
 		jitter  float64
 		attempt int
 		limit   time.Duration
+		low     time.Duration
+		det     time.Duration
 	}{
-		{"unbounded overflow", 0.25, 1024, 0},
-		{"unbounded full", 1, 1024, 0},
-		{"capped", 0.25, 3, time.Minute},
-		{"nanoseconds", 1, 0, 0},
+		{"unbounded overflow", time.Nanosecond, 0.25, 1024, 0, 3 << 61, math.MaxInt64},
+		{"unbounded full", time.Nanosecond, 1, 1024, 0, time.Nanosecond, math.MaxInt64},
+		{"capped", time.Minute, 0.25, 3, time.Minute, 45 * time.Second, time.Minute},
+		{"uncapped", time.Second, 0.25, 0, 0, 750 * time.Millisecond, time.Second},
+		{"one nanosecond", time.Nanosecond, 0.25, 0, 0, time.Nanosecond, time.Nanosecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			for _, u := range []float64{0, math.SmallestNonzeroFloat64, 1e-12, 0.5, below} {
-				next := Exponential(time.Nanosecond, WithExponentialFactor(2), WithExponentialJitter(tc.jitter),
+				next := Exponential(tc.base, WithExponentialFactor(2), WithExponentialJitter(tc.jitter),
 					WithExponentialMaxDelay(tc.limit), WithExponentialJitterMode(JitterFull),
 					WithExponentialJitterSource(func() float64 { return u }))
 				d := next(tc.attempt, nil)
-				require.Positive(t, d, "u = %v", u)
-
-				limit := tc.limit
-				if limit == 0 {
-					limit = math.MaxInt64
-				}
-
-				require.LessOrEqual(t, d, limit, "u = %v", u)
+				require.GreaterOrEqual(t, d, tc.low, "u = %v", u)
+				require.LessOrEqual(t, d, max(time.Nanosecond, tc.det-time.Nanosecond), "u = %v", u)
 			}
 		})
+	}
+}
+
+func TestExponentialFullJitterZeroDelay(t *testing.T) {
+	t.Parallel()
+
+	for _, base := range []time.Duration{0, time.Nanosecond} {
+		next := Exponential(base, WithExponentialFactor(0.5), WithExponentialJitter(1),
+			WithExponentialJitterMode(JitterFull), WithExponentialJitterSource(func() float64 { return 0.5 }))
+		require.Zero(t, next(1, nil), "base delay = %v", base)
 	}
 }
 
@@ -177,8 +185,24 @@ func TestExponentialJitterSourceClamped(t *testing.T) {
 		})
 	}
 
-	require.InDelta(t, 0, unitSample(-0.0), 0)
+	zero := unitSample(math.Copysign(0, -1))
+	require.Zero(t, zero)
+	require.False(t, math.Signbit(zero))
 	require.Less(t, unitSample(1), 1.0)
+}
+
+func TestExponentialJitterSourceReset(t *testing.T) {
+	t.Parallel()
+
+	const base = time.Second
+
+	next := Exponential(base, WithExponentialJitter(1), WithExponentialJitterSource(func() float64 {
+		t.Fatal("reset jitter source was called")
+		return 0
+	}), WithExponentialJitterSource(nil))
+	delay := next(0, nil)
+	require.GreaterOrEqual(t, delay, base)
+	require.LessOrEqual(t, delay, 2*base)
 }
 
 // TestExponentialFullJitterKeepsRetrying runs Do with full jitter whose source draws 0: the shortest delay is positive,
