@@ -51,7 +51,9 @@ func Do(ctx context.Context, fn func(context.Context) error, opts ...Option) err
 // Policy is a retry configuration materialized once via [NewPolicy], letting
 // hot call paths (e.g. a per-request HTTP attempt) reuse it across calls
 // without re-processing options on every invocation. A Policy is immutable
-// after construction and safe for concurrent use.
+// after construction and safe for concurrent use when its configured callbacks
+// and clock are safe for concurrent use. This includes any jitter source used
+// by its delay function.
 type Policy struct {
 	cfg *options
 }
@@ -239,23 +241,50 @@ const (
 	JitterAdditive JitterMode = iota
 	// JitterSymmetric varies the delay in either direction: d * (1 + j*(2*u - 1)).
 	JitterSymmetric
+	// JitterFull varies a positive delay d by sampling d*(1 - j + j*u).
+	// With j = 1 the sample is uniform in [0, d). With positive jitter
+	// the result is clamped to [1ns, d-1ns] when d > 1ns. A delay of 1ns
+	// stays at 1ns. A zero delay stays at zero and stops [Do].
+	JitterFull
 )
 
 // Exponential returns a [NextDelayFunc] that implements exponential
 // backoff with optional jitter, suitable for [WithNextDelay]:
 //
 //	d = min(maxDelay, baseDelay * factor^attempt)
-//	delay(attempt) = clamp(jitterMode(d), 0, maxDelay)
+//
+// The selected [JitterMode] varies d and the result is capped at maxDelay.
+// [JitterFull] also applies a 1ns floor when d is positive.
 //
 // A zero or negative baseDelay yields 0 for every attempt, which stops [Do]
 // from retrying. [WithExponentialMaxDelay] caps the delay (unbounded by
 // default), [WithExponentialFactor] sets the multiplier (default
 // [DefaultExponentialFactor]) and [WithExponentialJitter] sets the jitter fraction
-// (zero by default). [WithExponentialJitterMode] selects [JitterAdditive]
-// or [JitterSymmetric]. The returned function is safe for concurrent
-// use.
+// (zero by default). [WithExponentialJitterMode] selects [JitterAdditive],
+// [JitterSymmetric] or [JitterFull], and [WithExponentialJitterSource] replaces
+// the random source of the jitter. The returned function is safe for concurrent
+// use when the source is.
 func Exponential(baseDelay time.Duration, opts ...ExponentialOption) NextDelayFunc {
-	return exponential(baseDelay, newExponentialOptions(opts...), rand.Float64) // #nosec G404 -- non-cryptographic retry jitter
+	o := newExponentialOptions(opts...)
+
+	sample := rand.Float64 // #nosec G404 -- non-cryptographic retry jitter
+	if source := o.jitterSource; source != nil {
+		sample = func() float64 { return unitSample(source()) }
+	}
+
+	return exponential(baseDelay, o, sample)
+}
+
+// unitSample clamps a jitter sample into [0, 1); NaN becomes 0.
+func unitSample(u float64) float64 {
+	switch {
+	case u >= 1:
+		return math.Nextafter(1, 0)
+	case u > 0:
+		return u
+	default:
+		return 0
+	}
 }
 
 func exponential(baseDelay time.Duration, o *exponentialOptions, sample func() float64) NextDelayFunc {
@@ -290,7 +319,7 @@ func exponential(baseDelay time.Duration, o *exponentialOptions, sample func() f
 		d := limit
 
 		if math.IsInf(multiplier, 1) || product >= float64(math.MaxInt64) {
-			if mode != JitterSymmetric {
+			if mode != JitterSymmetric && mode != JitterFull {
 				return limit
 			}
 		} else {
@@ -301,24 +330,37 @@ func exponential(baseDelay time.Duration, o *exponentialOptions, sample func() f
 		}
 
 		if jitter > 0 {
-			u := sample()
-			if mode == JitterSymmetric {
-				delay := float64(d) * (1 + jitter*(2*u-1))
-				if delay >= float64(limit) {
-					return limit
-				}
-
-				return time.Duration(delay)
-			}
-
-			extra := float64(d) * jitter * u
-			if extra >= float64(limit-d) {
-				return limit
-			}
-
-			d += time.Duration(extra)
+			return applyJitter(d, limit, jitter, sample(), mode)
 		}
 
 		return d
 	}
+}
+
+// applyJitter varies the capped delay d by the fraction j at sample u, never past limit.
+func applyJitter(d, limit time.Duration, j, u float64, mode JitterMode) time.Duration {
+	switch mode {
+	case JitterFull:
+		delay := float64(d) * (1 - j + j*u)
+		if delay >= float64(d) { // rounding at u close to 1; float64(d) may exceed math.MaxInt64
+			return max(d-time.Nanosecond, time.Nanosecond)
+		}
+
+		return max(time.Duration(delay), 1)
+	case JitterSymmetric:
+		delay := float64(d) * (1 + j*(2*u-1))
+		if delay >= float64(limit) {
+			return limit
+		}
+
+		return time.Duration(delay)
+	case JitterAdditive:
+	}
+
+	extra := float64(d) * j * u
+	if extra >= float64(limit-d) {
+		return limit
+	}
+
+	return d + time.Duration(extra)
 }

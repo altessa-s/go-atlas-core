@@ -100,7 +100,8 @@ var policy = retry.NewPolicy(retry.WithMaxAttempts(3), retry.WithNextDelay(retry
 err := policy.Do(ctx, attempt) // same semantics as retry.Do
 ```
 
-A `Policy` is immutable after construction and safe for concurrent use.
+A `Policy` is immutable after construction and safe for concurrent use when its configured callbacks and clock are safe for concurrent use.
+This includes any jitter source used by its delay function.
 
 ## Exponential backoff
 
@@ -112,7 +113,8 @@ below. Build it once and reuse it: the returned function allocates nothing per c
 | `WithExponentialMaxDelay` | unbounded                         | Cap on the computed delay; non-positive values are ignored |
 | `WithExponentialFactor`   | `DefaultExponentialFactor` (1.5)  | Multiplier per attempt; zero means the default           |
 | `WithExponentialJitter`   | 0 (deterministic)                 | Maximum jitter as a fraction of the capped delay (0–1)   |
-| `WithExponentialJitterMode` | `JitterAdditive`                | Additive jitter only increases the delay. `JitterSymmetric` can also shorten it. Unknown modes use additive jitter. |
+| `WithExponentialJitterMode` | `JitterAdditive`                | Additive jitter only increases the delay. `JitterSymmetric` can also shorten it. `JitterFull` samples uniformly in [0, d) with jitter 1. Unknown modes use additive jitter. |
+| `WithExponentialJitterSource` | `math/rand/v2`                | Source of the jitter samples, uniform in [0, 1); samples outside it are clamped. Set it for deterministic delays in tests. |
 
 ```go
 backoff := retry.Exponential(100*time.Millisecond,
@@ -120,3 +122,16 @@ backoff := retry.Exponential(100*time.Millisecond,
     retry.WithExponentialJitter(0.2),
 )
 ```
+
+Full jitter spreads the retries of many clients that failed together. Here, `d` is the capped exponential delay.
+
+```go
+backoff := retry.Exponential(100*time.Millisecond,
+    retry.WithExponentialMaxDelay(30*time.Second),
+    retry.WithExponentialJitter(1),
+    retry.WithExponentialJitterMode(retry.JitterFull),
+)
+```
+
+With positive jitter and a deterministic delay greater than 1ns, `JitterFull` returns a delay from 1ns through `d - 1ns`.
+A deterministic delay of 1ns stays at 1ns. A deterministic delay of zero stays at zero and stops `Do`.
