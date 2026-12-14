@@ -4,11 +4,12 @@ MAKEFLAGS      			+= --warn-undefined-variables
 MAKEFLAGS      			+= --no-builtin-rules
 MODULE         			:= github.com/altessa-s/go-atlas-core
 # Directories holding a go.mod, root first. Every Go target runs in each one.
-MODULES        			:= .
-# Sub-modules released with the root under the same version. Empty: no
-# sub-module is released together with the root, so make release tags only
-# VERSION.
-NESTED_MODULES 			:=
+# types/decimal128 is a separate module so shopspring/decimal stays out of the
+# root module's requirements.
+MODULES        			:= . types/decimal128
+# Sub-modules released with the root under the same version: make release tags
+# VERSION and <dir>/VERSION for each.
+NESTED_MODULES 			:= types/decimal128
 # Sub-modules nested-build-check vets against the root without replace
 # directives, together with the latest released <dir>/v* tag of each: every
 # sub-module a consumer combines with a root release, so NESTED_MODULES and
