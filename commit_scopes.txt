@@ -57,6 +57,7 @@ time/timeformat             # Time formatting
 types                       # Type helpers
 types/bits                  # Bit operations
 types/constraints           # Generic constraints
+types/decimal128            # Exact decimal128 range checks (separate module)
 types/nilcheck              # Nil checks
 types/optional              # Optional values
 types/ptr                   # Pointer helpers
