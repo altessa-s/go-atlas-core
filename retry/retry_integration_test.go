@@ -119,12 +119,15 @@ func TestDo_JoinLastErrorOnRealDeadline(t *testing.T) {
 
 	const timeout = 50 * time.Millisecond
 
+	// The deadline runs from the creation of the context, so the clock starts before it: started after, a slow machine
+	// measures less than the timeout.
+	start := time.Now()
+
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
 	var log attemptLog
 
-	start := time.Now()
 	err := retry.Do(ctx, log.fn(errTransient),
 		retry.WithMaxAttempts(-1),
 		retry.WithNextDelay(func(int, error) time.Duration { return 10 * time.Millisecond }),
